@@ -56,7 +56,9 @@ Dans l’application Android autonome, **Paramètres → Lecture simultanée** (
 
 ### Annotations à l’écran sur Android
 
-Utilisez la même version de l’application Android et de la CLI ou de l’application de bureau. Sur le téléphone, ouvrez **Paramètres → Annotations à l’écran** (设置 → 屏幕标注) et autorisez Skyphone à s’afficher par-dessus les autres applications. La commande vocale fonctionne aussi sans cette autorisation. Le même APK permet une utilisation autonome ou depuis un ordinateur via ADB.
+Utilisez la même version de l’application Android et de la CLI ou de l’application de bureau. Sur le téléphone, ouvrez **Paramètres → Bouton flottant et sous-titres** (设置 → 悬浮钮与字幕) et autorisez Skyphone à s’afficher par-dessus les autres applications. La commande vocale fonctionne aussi sans cette autorisation. Le même APK permet une utilisation autonome ou depuis un ordinateur via ADB.
+
+En mode autonome, touchez le bouton flottant pour régler séparément le micro et la voix de l’assistant. Vous pouvez masquer ou réorganiser les actions. Les sous-titres laissent passer les appuis, sauf pendant leur déplacement. Verrouillez le bouton pour qu’il laisse aussi passer les appuis. Déverrouillez-le depuis l’accueil ou la notification.
 
 Dans le convertisseur de la calculatrice, essayez « Entoure l’icône de température et surligne la ligne des longueurs. Explique la différence à l’écran sans appuyer sur quoi que ce soit. » Le texte apparaît progressivement. Les annotations laissent passer les appuis et s’effacent automatiquement ou sur demande. Android peut les masquer sur l’écran de verrouillage et les écrans protégés.
 

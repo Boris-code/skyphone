@@ -56,7 +56,9 @@ In der eigenständigen Android-App können Sie unter **Einstellungen → Gleichz
 
 ### Bildschirmmarkierungen auf Android
 
-Verwenden Sie dieselbe Version der Android-App und der CLI oder Desktop-App. Erlauben Sie Skyphone auf dem Smartphone unter **Einstellungen → Bildschirmmarkierungen** (设置 → 屏幕标注), Inhalte über anderen Apps anzuzeigen. Die Sprachsteuerung funktioniert auch ohne diese Berechtigung. Dieselbe APK unterstützt Sitzungen auf dem Smartphone und über ADB.
+Verwenden Sie dieselbe Version der Android-App und der CLI oder Desktop-App. Erlauben Sie Skyphone auf dem Smartphone unter **Einstellungen → Schwebende Schaltfläche und Untertitel** (设置 → 悬浮钮与字幕), Inhalte über anderen Apps anzuzeigen. Die Sprachsteuerung funktioniert auch ohne diese Berechtigung. Dieselbe APK unterstützt Sitzungen auf dem Smartphone und über ADB.
+
+Tippen Sie bei einer Sitzung auf dem Smartphone auf die schwebende Schaltfläche, um Mikrofon und Assistententon getrennt zu steuern. Aktionen lassen sich umsortieren oder ausblenden. Untertitel lassen Berührungen durch, außer beim Verschieben. Sperren Sie die Schaltfläche, um auch dort Berührungen durchzulassen. Entsperren Sie sie auf der Startseite oder über die Benachrichtigung.
 
 Probieren Sie in der Einheitenumrechnung des Taschenrechners „Kreise das Temperatursymbol ein und hebe die Zeile für Länge hervor. Erkläre den Unterschied auf dem Bildschirm, ohne etwas anzutippen.“ Der Text erscheint nach und nach. Markierungen lassen Berührungen durch und verschwinden automatisch oder auf Zuruf. Android kann sie auf dem Sperrbildschirm und in geschützten Ansichten ausblenden.
 

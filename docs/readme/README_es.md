@@ -56,7 +56,9 @@ En la app autónoma de Android, activa **Ajustes → Reproducción simultánea**
 
 ### Anotaciones en la pantalla de Android
 
-Usa la misma versión de la app de Android y de la CLI o la app de escritorio. En el móvil, abre **Ajustes → Anotaciones en pantalla** (设置 → 屏幕标注) y permite que Skyphone se muestre sobre otras apps. El control por voz funciona también sin este permiso. El mismo APK admite sesiones autónomas y sesiones desde el ordenador por ADB.
+Usa la misma versión de la app de Android y de la CLI o la app de escritorio. En el móvil, abre **Ajustes → Botón flotante y subtítulos** (设置 → 悬浮钮与字幕) y permite que Skyphone se muestre sobre otras apps. El control por voz funciona también sin este permiso. El mismo APK admite sesiones autónomas y sesiones desde el ordenador por ADB.
+
+En una sesión autónoma, toca el botón flotante para controlar por separado el micrófono y la voz del asistente. Puedes ocultar o reordenar las acciones. Los subtítulos dejan pasar los toques salvo al moverlos. Bloquea el botón para que también deje pasar los toques y desbloquéalo desde Inicio o la notificación.
 
 En el conversor de unidades de la calculadora, prueba a decir «Rodea el icono de temperatura y resalta la fila de longitud. Explica la diferencia en pantalla sin tocar nada». El texto aparece a medida que se genera. Las marcas dejan pasar los toques y se borran solas o cuando lo pidas. Android puede ocultarlas en la pantalla de bloqueo y en las vistas protegidas.
 
