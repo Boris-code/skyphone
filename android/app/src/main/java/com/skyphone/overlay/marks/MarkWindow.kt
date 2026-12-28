@@ -19,7 +19,7 @@ import org.json.JSONObject
 import java.lang.ref.WeakReference
 import java.util.function.Consumer
 
-/** One window for annotations and optional phone session controls. Main thread only. */
+/** Annotations and optional phone session controls. Main thread only. */
 internal class MarkWindow private constructor(
     private val app: Context, commands: DockCommands?,
 ) : AutoCloseable {
@@ -38,18 +38,24 @@ internal class MarkWindow private constructor(
     private val display = app.getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
     private val ctx = app.createDisplayContext(display).createWindowContext(LayoutParams.TYPE_APPLICATION_OVERLAY, null)
     private val wm = ctx.getSystemService(WindowManager::class.java)
-    val controls = commands?.let { SessionOverlay(ctx, it, ::activateControls, ::clear) }
+    val controls = commands?.let {
+        SessionOverlay(
+            ctx, it, ::activateControls, ::clear,
+            OverlayWindowPolicy::windowFlags, ::controlsPassThroughAlpha, ::onSeparateControlsChanged,
+        )
+    }
     val annotationsEnabled get() = prefs.getBoolean("marks_text", true) || prefs.getBoolean("marks_shapes", true)
     private val board = Board(ctx)
-    private val root = controls ?: board
+    // Before Android 13 we cannot restrict the touch region of a full-screen window.
+    // Keep annotations non-touchable and give the controls snug, separate windows.
+    private val combined = controls != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    private val root = if (combined) requireNotNull(controls) else board
     private val stream = MarkStream()
     private lateinit var params: LayoutParams
     private var controlsActivated: Boolean? = null
-    // Guards stay dormant at minSdk 33 but keep the overlay safe if minSdk drops to Android 11/12.
-    @SuppressLint("ObsoleteSdkInt")
+    private var boardHasContent = false
     private val touchRegionSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
     private val maxObscuringOpacity: Float
-        @SuppressLint("ObsoleteSdkInt")
         get() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             ctx.getSystemService(InputManager::class.java).maximumObscuringOpacityForTouch
         } else {
@@ -59,10 +65,11 @@ internal class MarkWindow private constructor(
 
     init {
         if (controls != null) {
-            controls.addView(board, 0)
+            if (combined) controls.addView(board, 0)
             board.captions = Consumer(controls::setCaption)
             redraw()
-        } else {
+        }
+        if (!combined) {
             board.contentPresence = Consumer(::onMarksPresenceChanged)
         }
         params = LayoutParams(-1, -1, LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -71,16 +78,34 @@ internal class MarkWindow private constructor(
             setFitInsetsTypes(0)
             layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             gravity = Gravity.TOP or Gravity.START
-            // Controls start hidden and untouchable until SessionOverlay sets the panel region;
-            // an empty annotation-only board stays fully transparent so it uses no opacity budget.
-            alpha = OverlayWindowPolicy.windowAlpha(controls != null, false, false, maxObscuringOpacity)
-            title = if (controls == null) "Skyphone Marks" else "Skyphone"
+            // Combined controls start hidden and untouchable until SessionOverlay sets the panel region;
+            // a separate annotation board stays fully transparent while empty so it uses no opacity budget.
+            alpha = OverlayWindowPolicy.windowAlpha(combined, false, false, maxObscuringOpacity)
+            title = if (combined) "Skyphone" else "Skyphone Marks"
         }
         wm.addView(root, params)
+        if (controls != null && !combined) {
+            // DockArea resolves physical screen coordinates, so anchor from the top-left corner.
+            @SuppressLint("RtlHardcoded")
+            val panel = LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT,
+                LayoutParams.TYPE_APPLICATION_OVERLAY, OverlayWindowPolicy.windowFlags(true),
+                PixelFormat.TRANSLUCENT).apply {
+                gravity = Gravity.TOP or Gravity.LEFT
+                setFitInsetsTypes(0)
+                layoutInDisplayCutoutMode = LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                title = "Skyphone"
+            }
+            try {
+                wm.addView(controls, panel)
+            } catch (e: RuntimeException) {
+                wm.removeViewImmediate(root)
+                throw e
+            }
+        }
     }
 
     private fun activateControls(interactive: Boolean): Boolean {
-        if (controls == null || !root.isAttachedToWindow) return false
+        if (!combined || controls == null || !root.isAttachedToWindow) return false
         if (controlsActivated == interactive) return true
         // The board outside the small movable regions is still a pass-through
         // surface. Use the board's opacity budget in both locked and unlocked mode.
@@ -100,10 +125,30 @@ internal class MarkWindow private constructor(
         return applyLayout(touchable = interactive, alpha = alpha).also { if (it) controlsActivated = interactive }
     }
 
-    private fun onMarksPresenceChanged(present: Boolean) {
-        if (controls != null || current !== this || !root.isAttachedToWindow) return
-        val alpha = OverlayWindowPolicy.windowAlpha(false, false, present, maxObscuringOpacity)
+    private fun boardAlpha(): Float {
+        if (!boardHasContent) return 0f
+        val extra = if (!combined) controls?.passThroughWindows ?: 0 else 0
+        return if (extra > 0) OverlayWindowPolicy.allocateOpacityBudget(maxObscuringOpacity, 1 + extra)
+            else OverlayWindowPolicy.windowAlpha(false, false, true, maxObscuringOpacity)
+    }
+
+    private fun controlsPassThroughAlpha(): Float {
+        val windows = (if (boardHasContent) 1 else 0) + (controls?.passThroughWindows ?: 0)
+        return OverlayWindowPolicy.allocateOpacityBudget(maxObscuringOpacity, windows.coerceAtLeast(1))
+    }
+
+    private fun onSeparateControlsChanged() {
+        if (combined || controls == null || current !== this || !root.isAttachedToWindow) return
+        val alpha = boardAlpha()
         if (params.alpha != alpha) applyLayout(touchable = false, alpha = alpha)
+    }
+
+    private fun onMarksPresenceChanged(present: Boolean) {
+        boardHasContent = present
+        if (combined || current !== this || !root.isAttachedToWindow) return
+        val alpha = boardAlpha()
+        if (params.alpha != alpha) applyLayout(touchable = false, alpha = alpha)
+        if (controls != null) controls.refreshSeparateLayout()
     }
 
     private fun applyLayout(touchable: Boolean, alpha: Float): Boolean {
@@ -165,6 +210,9 @@ internal class MarkWindow private constructor(
         if (current !== this) return
         active = null
         clear()
+        if (!combined && controls != null && controls.parent != null) {
+            runCatching { wm.removeViewImmediate(controls) }
+        }
         if (root.parent != null) runCatching { wm.removeViewImmediate(root) }
     }
 }

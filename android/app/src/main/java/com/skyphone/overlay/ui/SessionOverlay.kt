@@ -2,6 +2,7 @@ package com.skyphone.overlay.ui
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Region
 import android.os.Build
@@ -14,6 +15,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityManager
 import android.widget.Chronometer
 import android.widget.FrameLayout
@@ -32,12 +34,18 @@ internal class DockCommands(
     val resumeVoice: () -> Unit = {},
 )
 
-/** One overlay window, two independent anchors. No invisible full-screen touch layer. */
+/**
+ * Session controls share the annotation window on Android 13+ and use snug,
+ * separate windows for the panel and caption on Android 11–12. No invisible full-screen touch layer.
+ */
 internal class SessionOverlay(
     context: Context,
     private val commands: DockCommands,
     private val onTouchRegionReady: (Boolean) -> Boolean,
     private val onClear: () -> Unit,
+    private val windowFlags: (Boolean) -> Int,
+    private val passThroughAlpha: () -> Float,
+    private val onSeparateStateChanged: () -> Unit,
 ) : FrameLayout(context) {
     companion object {
         const val ENABLED = "session_controls"
@@ -48,6 +56,9 @@ internal class SessionOverlay(
         const val CUSTOM = 3
     }
 
+    private val separateWindow = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+        context.getSystemService(WindowManager::class.java)
+    } else null
     private val prefs = context.getSharedPreferences("skyphone_prefs", Context.MODE_PRIVATE)
     private val positions = DockPositions(
         { sub, landscape, fallback -> DockStyle.read(prefs, sub, landscape, fallback) },
@@ -76,6 +87,9 @@ internal class SessionOverlay(
     private var captionPoint = DockPoint.BOTTOM
     private var openedAt = 0L
     private var lastRegions: List<DockBox>? = null
+    private var lastPanelBox: DockBox? = null
+    private var lastSubBox: DockBox? = null
+    private var lastSeparatePassThrough = -1
     private var regionRetries = 0
     private val retryRegion = Runnable { if (isAttachedToWindow) position() }
     private val idle = Runnable { change(DockMode.BUTTON) }
@@ -196,7 +210,9 @@ internal class SessionOverlay(
     }
 
     init {
-        addView(subtitle, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        // On Android 11–12 the caption gets its own snug window so the space between
+        // the floating button and the caption never intercepts touches.
+        if (separateWindow == null) addView(subtitle, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         addView(panel, LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
         button.action { change(if (editing) DockMode.BUTTON else DockMode.MENU) }
         subtitle.setOnClickListener { if (editing) change(DockMode.BUTTON) }
@@ -205,6 +221,18 @@ internal class SessionOverlay(
         drag(subtitle, true)
         loadMenu()
         paintState()
+    }
+
+    internal val passThroughWindows: Int
+        get() = if (separateWindow == null) 0 else
+            (if (locked) 1 else 0) + (if (subtitle.isVisible && !editing) 1 else 0)
+
+    internal fun refreshSeparateLayout() {
+        if (separateWindow != null) positionSeparate()
+    }
+
+    private fun syncSeparateState() {
+        if (separateWindow != null) positionSeparate()
     }
 
     fun setCaption(text: String) {
@@ -314,6 +342,7 @@ internal class SessionOverlay(
             showFull || !hasText -> ""
             else -> copy
         })
+        if (separateWindow != null) requestLayout()
     }
 
     private fun paintState() {
@@ -342,6 +371,7 @@ internal class SessionOverlay(
         updateText()
         describe()
         requestLayout()
+        syncSeparateState()
         if (open && full.isVisible) full.post { full.fullScroll(FOCUS_DOWN) }
     }
 
@@ -384,11 +414,16 @@ internal class SessionOverlay(
                 MotionEvent.ACTION_DOWN -> {
                     x = e.rawX
                     y = e.rawY
-                    origin = obj.x.roundToInt() to obj.y.roundToInt()
+                    origin = if (separateWindow != null) {
+                        val box = if (sub) lastSubBox else lastPanelBox
+                        (box?.x ?: 0) to (box?.y ?: 0)
+                    } else {
+                        obj.x.roundToInt() to obj.y.roundToInt()
+                    }
                     moved = false
                     cancelled = false
                     originalMode = mode
-                    landscape = width > height
+                    landscape = isLandscape()
                     v.isPressed = true
                 }
                 MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> {
@@ -399,14 +434,16 @@ internal class SessionOverlay(
                 }
                 MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP -> {
                     if (e.actionMasked == MotionEvent.ACTION_UP) v.isPressed = false
-                    if (cancelled || mode != originalMode || landscape != (width > height)) return@setOnTouchListener true
+                    if (cancelled || mode != originalMode || landscape != isLandscape()) return@setOnTouchListener true
                     val dx = e.rawX - x
                     val dy = e.rawY - y
                     if (hypot(dx, dy) > slop) moved = true
                     if (moved) {
                         v.isPressed = false
+                        val vw = obj.width.takeIf { it > 0 } ?: obj.measuredWidth
+                        val vh = obj.height.takeIf { it > 0 } ?: obj.measuredHeight
                         val p = area().fromPixel(origin.first + dx.roundToInt(), origin.second + dy.roundToInt(),
-                            obj.width, obj.height, if (sub) captionPoint else anchor)
+                            vw, vh, if (sub) captionPoint else anchor)
                         if (sub) captionPoint = p else anchor = p
                         position()
                         if (e.actionMasked == MotionEvent.ACTION_UP) {
@@ -424,15 +461,25 @@ internal class SessionOverlay(
         }
     }
 
-    private fun area(w: Int = width, h: Int = height): DockArea {
-        val b = rootWindowInsets?.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-        val safe = if (b == null) SafeInsets.ZERO else SafeInsets(b.left, b.top, b.right, b.bottom)
-        return DockArea(w, h, safe, ime, context.dp(6))
+    private fun displayBounds(): Rect? = separateWindow?.currentWindowMetrics?.bounds
+
+    private fun isLandscape(): Boolean {
+        val b = displayBounds()
+        return if (b != null) b.width() > b.height() else width > height
     }
 
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-        val safe = area(measuredWidth, measuredHeight)
+    private fun area(w: Int = width, h: Int = height): DockArea {
+        val bounds = displayBounds()
+        val insets = separateWindow?.currentWindowMetrics?.windowInsets ?: rootWindowInsets
+        val b = insets?.getInsetsIgnoringVisibility(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+        val safe = if (b == null) SafeInsets.ZERO else SafeInsets(b.left, b.top, b.right, b.bottom)
+        val imeBottom = if (separateWindow != null) {
+            maxOf(ime, insets?.getInsets(WindowInsets.Type.ime())?.bottom ?: 0)
+        } else ime
+        return DockArea(bounds?.width() ?: w, bounds?.height() ?: h, safe, imeBottom, context.dp(6))
+    }
+
+    private fun measureControls(safe: DockArea) {
         fun exact(n: Int) = MeasureSpec.makeMeasureSpec(n, MeasureSpec.EXACTLY)
         fun limit(n: Int) = MeasureSpec.makeMeasureSpec(n, MeasureSpec.AT_MOST)
         val panelW = when {
@@ -441,7 +488,17 @@ internal class SessionOverlay(
             else -> menu.plan(safe.w).width
         }
         panel.measure(exact(minOf(safe.w, panelW)), limit(minOf(safe.h, context.dp(222))))
-        if (subtitle.isVisible) subtitle.measure(limit((safe.w-context.dp(12)).coerceAtLeast(1)), limit(safe.h))
+        if (subtitle.isVisible) subtitle.measure(limit((safe.w - context.dp(12)).coerceAtLeast(1)), limit(safe.h))
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        if (separateWindow != null) {
+            measureControls(area())
+            setMeasuredDimension(panel.measuredWidth, panel.measuredHeight)
+            return
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+        measureControls(area(measuredWidth, measuredHeight))
     }
 
     override fun onApplyWindowInsets(insets: WindowInsets): WindowInsets {
@@ -457,12 +514,35 @@ internal class SessionOverlay(
     }
     private var lastBars: android.graphics.Insets? = null
 
+    @SuppressLint("RtlHardcoded") // DockArea returns physical screen coordinates.
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        val wm = separateWindow ?: return
+        if (subtitle.parent == null) {
+            val lp = WindowManager.LayoutParams(WRAP_CONTENT, WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, windowFlags(false),
+                PixelFormat.TRANSLUCENT).apply {
+                gravity = Gravity.TOP or Gravity.LEFT
+                setFitInsetsTypes(0)
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                alpha = passThroughAlpha()
+                title = "Skyphone Captions"
+            }
+            runCatching { wm.addView(subtitle, lp) }
+        }
+        syncSeparateState()
+    }
+
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
         position()
     }
 
     private fun position() {
+        if (separateWindow != null) {
+            positionSeparate()
+            return
+        }
         if (width <= 0 || height <= 0) return
         val landscape = width > height
         if (wide != landscape) {
@@ -487,8 +567,69 @@ internal class SessionOverlay(
         publish(DockRules.touch(mode, box, sub))
     }
 
-    @SuppressLint("ObsoleteSdkInt") // Dormant at minSdk 33; guards Android 11/12 if minSdk is lowered.
+    private fun positionSeparate() {
+        val wm = separateWindow ?: return
+        if (!isAttachedToWindow) return
+        val bounds = wm.currentWindowMetrics.bounds
+        if (bounds.width() <= 0 || bounds.height() <= 0) return
+        val landscape = bounds.width() > bounds.height()
+        if (wide != landscape) {
+            anchor = positions.get(false, landscape, DockPoint.START)
+            captionPoint = when (captionMode) {
+                TOP -> DockPoint.TOP
+                CUSTOM -> positions.get(true, landscape, DockPoint.BOTTOM)
+                else -> DockPoint.BOTTOM
+            }
+            wide = landscape
+        }
+        val safe = area()
+        val pw = panel.width.takeIf { it > 0 } ?: panel.measuredWidth
+        val ph = panel.height.takeIf { it > 0 } ?: panel.measuredHeight
+        if (pw <= 0 || ph <= 0) return
+        val passThrough = passThroughWindows
+        if (passThrough != lastSeparatePassThrough) {
+            lastSeparatePassThrough = passThrough
+            onSeparateStateChanged()
+        }
+        val box = safe.place(anchor, pw, ph)
+        lastPanelBox = box
+        val panelOk = updateSeparateWindow(wm, this, box.x, box.y, touchable = !locked)
+        val sub = if (subtitle.isVisible && subtitle.measuredWidth > 0 && subtitle.measuredHeight > 0) {
+            safe.subtitle(captionPoint, subtitle.measuredWidth, subtitle.measuredHeight, box, context.dp(8))
+        } else null
+        lastSubBox = sub
+        val subOk = sub == null || subtitle.parent == null ||
+            updateSeparateWindow(wm, subtitle, sub.x, sub.y, touchable = editing)
+        removeCallbacks(retryRegion)
+        if (panelOk && subOk) {
+            lastRegions = if (locked) emptyList() else listOf(box)
+            regionRetries = 0
+        } else {
+            lastRegions = null
+            if (regionRetries++ < 3 && isAttachedToWindow) postOnAnimation(retryRegion)
+        }
+    }
+
+    private fun updateSeparateWindow(wm: WindowManager, view: View, x: Int, y: Int, touchable: Boolean): Boolean {
+        val lp = view.layoutParams as? WindowManager.LayoutParams ?: return false
+        val flags = windowFlags(touchable)
+        val alpha = if (touchable) 1f else passThroughAlpha()
+        if (lp.x == x && lp.y == y && lp.flags == flags && lp.alpha == alpha) return true
+        val updated = WindowManager.LayoutParams().apply {
+            copyFrom(lp)
+            this.x = x
+            this.y = y
+            this.flags = flags
+            this.alpha = alpha
+        }
+        return runCatching { wm.updateViewLayout(view, updated) }.isSuccess
+    }
+
     private fun publish(boxes: List<DockBox>) {
+        if (separateWindow != null) {
+            positionSeparate()
+            return
+        }
         // AttachedSurfaceControl.setTouchableRegion requires API 33; without it a full-screen
         // window must stay FLAG_NOT_TOUCHABLE so it never swallows touches.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
@@ -537,6 +678,13 @@ internal class SessionOverlay(
         regionRetries = 0
         timer.stop()
         lastRegions = null
+        lastPanelBox = null
+        lastSubBox = null
+        lastSeparatePassThrough = -1
+        val wm = separateWindow
+        if (wm != null && subtitle.parent != null) {
+            runCatching { wm.removeViewImmediate(subtitle) }
+        }
         super.onDetachedFromWindow()
     }
 }
