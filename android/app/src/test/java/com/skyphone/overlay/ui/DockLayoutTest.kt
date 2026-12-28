@@ -97,6 +97,27 @@ class DockLayoutTest {
         assertEquals(202, side.x)
     }
 
+    @Test fun everyDockTouchRegionIsBoundedInsideTheWindowBeforeUnlocking() {
+        for ((w, h) in listOf(1260 to 2800, 2800 to 1260, 540 to 960, 360 to 640)) {
+            for (ime in listOf(0, h / 3, h)) {
+                val a = DockArea(w, h, SafeInsets(19, 53, 17, 30), ime, 14)
+                for (p in listOf(DockPoint.START, DockPoint.TOP, DockPoint.BOTTOM, DockPoint(0f, 1f))) {
+                    val box = a.place(p, 168, 168)
+                    val sub = a.subtitle(DockPoint.BOTTOM, 300, 120, box, 14)
+                    assertTrue(DockRules.touch(DockMode.LOCKED, box, sub).isEmpty())
+                    for (mode in listOf(DockMode.BUTTON, DockMode.MENU, DockMode.EDIT)) {
+                        for (b in DockRules.touch(mode, box, sub)) {
+                            assertTrue(
+                                "w=$w h=$h ime=$ime mode=$mode box=$b",
+                                OverlayGeometry.isBoundedRegion(w, h, b.x, b.y, b.right, b.bottom),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun fallbacksKeepTheUiReachable() {
         assertEquals(DockPoint.START, DockPoint(Float.NaN, Float.NEGATIVE_INFINITY).safe(DockPoint.START))
         assertEquals(DockPoint(0f,1f), DockPoint(-23f, 1.2f).safe(DockPoint.TOP))

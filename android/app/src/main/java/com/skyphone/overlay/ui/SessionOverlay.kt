@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Rect
 import android.graphics.Region
+import android.os.Build
 import android.os.SystemClock
 import android.text.TextUtils
 import android.util.TypedValue
@@ -486,7 +487,11 @@ internal class SessionOverlay(
         publish(DockRules.touch(mode, box, sub))
     }
 
+    @SuppressLint("ObsoleteSdkInt") // Dormant at minSdk 33; guards Android 11/12 if minSdk is lowered.
     private fun publish(boxes: List<DockBox>) {
+        // AttachedSurfaceControl.setTouchableRegion requires API 33; without it a full-screen
+        // window must stay FLAG_NOT_TOUCHABLE so it never swallows touches.
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
         if (lastRegions == boxes) return
         region.setEmpty()
         for (b in boxes) region.op(b.x, b.y, b.right, b.bottom, Region.Op.UNION)
@@ -498,7 +503,10 @@ internal class SessionOverlay(
                 val disabled = onTouchRegionReady(false)
                 surface?.setTouchableRegion(region)
                 disabled && surface != null
-            } else if (surface != null) {
+            } else if (surface != null && boxes.all {
+                    OverlayGeometry.isBoundedRegion(width, height, it.x, it.y, it.right, it.bottom)
+                }
+            ) {
                 surface.setTouchableRegion(region)
                 onTouchRegionReady(true)
             } else false
