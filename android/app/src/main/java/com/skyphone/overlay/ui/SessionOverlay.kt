@@ -28,6 +28,7 @@ internal class DockCommands(
     val microphone: (muted: Boolean) -> Unit,
     val speaker: (silent: Boolean) -> Unit,
     val lock: () -> Unit,
+    val resumeVoice: () -> Unit = {},
 )
 
 /** One overlay window, two independent anchors. No invisible full-screen touch layer. */
@@ -129,8 +130,12 @@ internal class SessionOverlay(
         }
     }
     private val microphone = Tool(DockSymbol.MIC, "关麦", "麦克风静音") {
-        val request = mic.request
-        if (request != null && (request || safeToActivate())) commands.microphone(request)
+        if (mic.voicePaused) {
+            if (safeToActivate()) commands.resumeVoice()
+        } else {
+            val request = mic.request
+            if (request != null && (request || safeToActivate())) commands.microphone(request)
+        }
     }
     private val speaker = Tool(DockSymbol.SOUND, "关声音", "关闭助手声音") {
         if (!quiet || safeToActivate()) commands.speaker(!quiet)
@@ -257,29 +262,34 @@ internal class SessionOverlay(
     }
 
     private fun describe() {
+        val voiceOff = mic.muted || mic.voicePaused
         button.symbol = when {
             locked -> DockSymbol.LOCK
             editing -> DockSymbol.CANCEL
-            mic.muted -> DockSymbol.MIC_OFF
+            voiceOff -> DockSymbol.MIC_OFF
             quiet -> DockSymbol.SILENT
             else -> DockSymbol.WAVE
         }
-        button.alert = mic.muted && !locked && !editing
+        button.alert = voiceOff && !locked && !editing
         button.contentDescription = when {
             locked -> null
             editing -> "取消移动字幕"
             else -> "展开会话控制，拖动可移位" + (if (quiet) "，助手声音已关" else "") +
-                (if (mic.muted) "，麦克风已静音" else "")
+                (if (mic.voicePaused) "，音频被占用，语音已暂停" else if (mic.muted) "，麦克风已静音" else "")
         }
         button.invalidate()
-        hint.text = if (mic.muted) "已关麦" else "收起"
-        hint.setTextColor(if (mic.muted) ink.danger else ink.accent)
-        microphone.icon.symbol = if (mic.muted) DockSymbol.MIC_OFF else DockSymbol.MIC
-        microphone.icon.alert = mic.muted
+        hint.text = when {
+            mic.voicePaused -> "语音暂停"
+            mic.muted -> "已关麦"
+            else -> "收起"
+        }
+        hint.setTextColor(if (voiceOff) ink.danger else ink.accent)
+        microphone.icon.symbol = if (voiceOff) DockSymbol.MIC_OFF else DockSymbol.MIC
+        microphone.icon.alert = voiceOff
         microphone.title.text = mic.label
         microphone.box.contentDescription = mic.description
-        microphone.box.isEnabled = mic.request != null
-        microphone.box.alpha = if (mic.request == null) .65f else 1f
+        microphone.box.isEnabled = mic.voicePaused || mic.request != null
+        microphone.box.alpha = if (!mic.voicePaused && mic.request == null) .65f else 1f
         microphone.tint()
         speaker.icon.symbol = if (quiet) DockSymbol.SILENT else DockSymbol.SOUND
         speaker.title.text = if (quiet) "开声音" else "关声音"

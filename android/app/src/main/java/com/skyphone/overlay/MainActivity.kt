@@ -80,8 +80,9 @@ class MainActivity : Activity() {
         private set
     private val inputReady get() = rootMode || SkyAccessibilityService.instance != null
     fun hasMic() = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-    private fun step() = nextStep(status, account, hasMic(),
-        inputReady, OverlayService.instance?.muted == true, cancelled)
+    private fun step() = OverlayService.changes.value.let {
+        nextStep(it.status, account, hasMic(), inputReady, it.muted, cancelled, it.voicePaused)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -109,11 +110,11 @@ class MainActivity : Activity() {
         refreshAccount()
         show(page)
         if (savedInstanceState == null) handle(intent)
-        // Render readiness immediately. Polling still covers external permission and mute changes.
-        scope.launch {
+        // Let a local mute tap update its labels in place before checking for a redraw.
+        scope.launch(Dispatchers.Main) {
             OverlayService.changes.collect {
                 if (resumed && page == Page.HOME && rendered != step()) show(Page.HOME)
-                if (resumed && page == Page.SETTINGS && !it.active) show(Page.SETTINGS)
+                if (resumed && page == Page.SETTINGS && !it.status.active) show(Page.SETTINGS)
             }
         }
         scope.launch {
@@ -428,11 +429,16 @@ class MainActivity : Activity() {
             }
             if (sessionControls && current != Step.CONNECTING) {
                 // Keep Stop attached so a tap immediately after Mute cannot be lost during layout.
-                fun muteLabel(step: Step) = if (step == Step.MUTED) "恢复麦克风" else "麦克风静音"
+                fun muteLabel(step: Step) = when (step) {
+                    Step.VOICE_PAUSED -> "恢复语音"
+                    Step.MUTED -> "恢复麦克风"
+                    else -> "麦克风静音"
+                }
                 lateinit var muteButton: TextView
                 muteButton = button(muteLabel(current)) {
                     if (status.active) {
-                        OverlayService.instance?.setMicrophoneMuted(rendered != Step.MUTED)
+                        if (rendered == Step.VOICE_PAUSED) OverlayService.instance?.resumeVoice()
+                        else OverlayService.instance?.setMicrophoneMuted(rendered != Step.MUTED)
                         val next = step()
                         heading.text = next.title
                         muteButton.text = muteLabel(next)
@@ -594,7 +600,8 @@ class MainActivity : Activity() {
                     prompt(current)
                     open(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
                 }.setNegativeButton("稍后", null).show()
-            Step.CONNECTING, Step.LIVE, Step.RUNNING, Step.MUTED -> OverlayService.instance?.stopSession("user_stop")
+            Step.CONNECTING, Step.LIVE, Step.RUNNING, Step.MUTED, Step.VOICE_PAUSED ->
+                OverlayService.instance?.stopSession("user_stop")
             Step.READY, Step.CANCELLED, Step.RETRY -> {
                 if (!prefs.getBoolean("asked_notify", false) &&
                     checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {

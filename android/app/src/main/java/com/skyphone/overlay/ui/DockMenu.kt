@@ -59,15 +59,22 @@ internal data class DockMenu(
     }
 }
 
-/** It is safe to silence a connecting session; never open its mic until it is ready. */
-internal data class DockMic(val muted: Boolean, val connecting: Boolean = false) {
-    val request: Boolean? get() = if (connecting && muted) null else !muted
+/** It is safe to silence a connecting session; never open its mic until it is ready.
+ * While another app holds audio focus, the mic slot resumes voice instead of toggling mute. */
+internal data class DockMic(
+    val muted: Boolean,
+    val connecting: Boolean = false,
+    val voicePaused: Boolean = false,
+) {
+    val request: Boolean? get() = if (voicePaused || (connecting && muted)) null else !muted
     val label get() = when {
+        voicePaused -> "恢复语音"
         muted && connecting -> "已关麦"
         muted -> "开麦"
         else -> "关麦"
     }
     val description get() = when {
+        voicePaused -> "音频被其他应用占用，点按恢复语音"
         muted && connecting -> "麦克风已静音，连接后可开启"
         muted -> "开启本次会话的麦克风"
         else -> "静音本次会话的麦克风，不关闭助手声音"

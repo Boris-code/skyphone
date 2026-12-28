@@ -22,6 +22,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.Display
+import android.widget.Toast
 import androidx.core.content.edit
 import com.skyphone.overlay.marks.MarkWindow
 import com.skyphone.overlay.MainActivity
@@ -63,12 +64,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 
+internal data class SessionState(
+    val status: SessionStatus,
+    val muted: Boolean = false,
+    val voicePaused: Boolean = false,
+)
+
 class OverlayService : Service() {
 
     companion object {
         const val ACTION_START_SESSION = "com.skyphone.overlay.START_SESSION"
         private const val STOP = "voice.stop"
         private const val MUTE = "voice.mute"
+        private const val RESUME_VOICE = "voice.resume"
         private const val UNMUTE = "voice.unmute"
         private const val UNLOCK = "controls.unlock"
         private const val SILENCE = "assistant.silent"
@@ -96,11 +104,9 @@ class OverlayService : Service() {
         var instance: OverlayService? = null
             private set
 
-        private val session = MutableStateFlow(SessionStatus.DISCONNECTED)
-        val changes = session.asStateFlow()
-        var status: SessionStatus
-            get() = session.value
-            private set(value) { session.value = value }
+        private val session = MutableStateFlow(SessionState(SessionStatus.DISCONNECTED))
+        internal val changes = session.asStateFlow()
+        val status get() = session.value.status
 
         fun accountReplaced() {
             accountRejected = false
@@ -135,8 +141,8 @@ class OverlayService : Service() {
     private var permissions = 0L
     private var recovery = ReconnectPolicy()
     private var watchdog: Job? = null
-    var muted = false
-        private set
+    private var muted = false
+    private val voicePaused get() = audio?.paused == true
     private var mediaProjection: MediaProjection? = null
     private var capturer: ProjectionCapturer? = null
     private var rtcClient: SkydiveRtcClient? = null
@@ -199,6 +205,7 @@ class OverlayService : Service() {
         when (intent?.action) {
             STOP -> stopSession("user_stop")
             MUTE, UNMUTE -> if (status.active) setMicrophoneMuted(intent.action == MUTE) else stopSelf()
+            RESUME_VOICE -> if (status.active) resumeVoice() else stopSelf()
             UNLOCK -> if (status.active) setOverlayLocked(false) else stopSelf()
             SILENCE, SOUND -> if (status.active) setSpeakerSilent(intent.action == SILENCE) else stopSelf()
             ACTION_START_SESSION -> if (!status.active) {
@@ -212,6 +219,7 @@ class OverlayService : Service() {
                         startForeground(NOTIF_ID, buildNotification("连接中"),
                             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
                                 ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                        muted = false
                         setStatus(SessionStatus.CONNECTING)
                         startSession(code, data, intent.getStringExtra(FastestAccess.RECEIPT))
                     } catch (e: kotlinx.coroutines.CancellationException) {
@@ -229,14 +237,32 @@ class OverlayService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun micState() = DockMic(muted, status == SessionStatus.CONNECTING)
+    private fun micState() = DockMic(muted, status == SessionStatus.CONNECTING, voicePaused)
 
     fun setMicrophoneMuted(value: Boolean) {
         if (!status.active || rtcClient == null || micState().request != value) return
         if (!value && getSystemService(android.media.AudioManager::class.java).isMicrophoneMute) return
         muted = value
         rtcClient?.setMuted(muted)
-        if (muted) rtcClient?.duck(false)
+        setStatus(status)
+    }
+
+    fun resumeVoice() {
+        if (!voicePaused || stopForCall()) return
+        if (audio?.resume() != true) {
+            Toast.makeText(this, "音频仍被占用，请稍后再试", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun stopForCall(): Boolean {
+        if (audio?.externalCall != true) return false
+        fail("检测到来电或通话，已停止共享", "phone_call")
+        return true
+    }
+
+    private fun applyVoiceState() {
+        if (stopForCall()) return
+        rtcClient?.setMuted(muted || voicePaused, pausePlayback = voicePaused)
         setStatus(status)
     }
 
@@ -271,6 +297,7 @@ class OverlayService : Service() {
             marks = MarkWindow.open(this, if (!controls) null else DockCommands(
                 stop = { stopSession("user_stop") }, microphone = ::setMicrophoneMuted,
                 speaker = ::setSpeakerSilent, lock = { setOverlayLocked(true) },
+                resumeVoice = ::resumeVoice,
             ))
             overlay?.setMic(micState())
             overlay?.setSpeakerSilent(speakerSilent)
@@ -325,14 +352,19 @@ class OverlayService : Service() {
     private fun fail(message: String, reason: String = "interrupted") {
         failure = message
         stopSession(reason)
-        status = SessionStatus.ERROR
+        session.value = SessionState(SessionStatus.ERROR)
     }
 
     private fun setStatus(next: SessionStatus) {
-        status = next
+        session.value = SessionState(next, muted, voicePaused)
         overlay?.setMic(micState())
         val nm = getSystemService(NotificationManager::class.java)
-        runCatching { nm.notify(NOTIF_ID, buildNotification(if (muted) "麦克风已静音" else next.label)) }
+        val label = when {
+            voicePaused -> "音频被占用，语音已暂停"
+            muted -> "麦克风已静音"
+            else -> next.label
+        }
+        runCatching { nm.notify(NOTIF_ID, buildNotification(label)) }
     }
 
     private suspend fun startSession(resultCode: Int, data: Intent, receipt: String?) {
@@ -340,7 +372,6 @@ class OverlayService : Service() {
         accountRejected = false
         failure = ""
         lastStopReason = ""
-        muted = false
         created = false
         negotiatedMarks = false
         sampled = false
@@ -366,7 +397,7 @@ class OverlayService : Service() {
             null
         }
         val coexist = prefs.getBoolean(VoiceAudio.MEDIA_COEXIST, false)
-        audio = VoiceAudio(this, coexist) { fail("音频被占用，请结束通话后重试") }
+        audio = VoiceAudio(this, coexist, ::applyVoiceState)
         if (audio?.externalCall == true) return fail("正在通话，请结束通话后重试", "phone_call")
         audio?.start()
         val proxyUrl = prefs.getString("http_proxy", "").orEmpty()
@@ -396,7 +427,8 @@ class OverlayService : Service() {
         }
 
         lateinit var rtc: SkydiveRtcClient
-        rtc = SkydiveRtcClient(this, mediaCoexist = coexist) { event ->
+        rtc = SkydiveRtcClient(this, mediaCoexist = coexist,
+            duckOnSpeech = { audio?.shouldDuck(muted, it) == true }) { event ->
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 if (rtcClient === rtc) onRtcEvent(event)
             } else handler.post { if (rtcClient === rtc) onRtcEvent(event) }
@@ -486,9 +518,7 @@ class OverlayService : Service() {
             while (rtcClient === rtc) {
                 delay(200)
                 if (rtcClient !== rtc) return@launch
-                if (audio?.externalCall == true) {
-                    return@launch fail("检测到来电或通话，已停止共享", "phone_call")
-                }
+                if (stopForCall()) return@launch
                 if (getSystemService(android.media.AudioManager::class.java).isMicrophoneMute) {
                     return@launch fail("麦克风已被系统关闭，请开启后重试", "mic_muted")
                 }
@@ -531,7 +561,7 @@ class OverlayService : Service() {
         marks?.clear()
         rtcClient?.disconnectPeerOnly()
         setStatus(SessionStatus.CONNECTING)
-        val label = if (muted) "正在重连 · 已静音" else "正在重连"
+        val label = if (muted || voicePaused) "正在重连 · 已静音" else "正在重连"
         runCatching { getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNotification(label)) }
     }
 
@@ -603,7 +633,6 @@ class OverlayService : Service() {
             RtcEvent.ChannelOpen -> Unit
             is RtcEvent.RemoteSpeech -> reader?.remoteSpeech(event.atMs)
             RtcEvent.AudioFailure -> fail("音频不可用，请检查麦克风和耳机")
-            is RtcEvent.Speaking -> rtcClient?.duck(audio?.shouldDuck(muted, event.active) == true)
             RtcEvent.FirstSample -> {
                 sampled = true
                 ready()
@@ -780,7 +809,7 @@ class OverlayService : Service() {
         executor = null
         runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         wakeLock = null
-        status = SessionStatus.DISCONNECTED
+        session.value = SessionState(SessionStatus.DISCONNECTED)
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -825,8 +854,12 @@ class OverlayService : Service() {
                     extras.putBoolean("android.requestPromotedOngoing", true)
                 }
                 if (status != SessionStatus.CONNECTING && text != "连接中") {
-                    val action = if (muted) "恢复麦克风" else "麦克风静音"
-                    addAction(Notification.Action.Builder(null, action, control(if (muted) UNMUTE else MUTE)).build())
+                    val action = when {
+                        voicePaused -> "恢复语音" to RESUME_VOICE
+                        muted -> "恢复麦克风" to UNMUTE
+                        else -> "麦克风静音" to MUTE
+                    }
+                    addAction(Notification.Action.Builder(null, action.first, control(action.second)).build())
                 }
                 val extra = when {
                     overlayLocked -> "解锁悬浮钮" to UNLOCK

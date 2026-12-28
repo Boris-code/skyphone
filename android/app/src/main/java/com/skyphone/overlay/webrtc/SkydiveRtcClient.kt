@@ -50,7 +50,6 @@ import kotlin.coroutines.resumeWithException
 sealed interface RtcEvent {
     data object FirstSample : RtcEvent
     data object AudioFailure : RtcEvent
-    data class Speaking(val active: Boolean) : RtcEvent
     data class RemoteSpeech(val atMs: Long) : RtcEvent
     data object ChannelOpen : RtcEvent
     data class SessionCreated(val raw: JSONObject, val atMs: Long) : RtcEvent
@@ -78,6 +77,7 @@ data class RemoteCommandUpdate(
 class SkydiveRtcClient(
     private val context: Context,
     private val mediaCoexist: Boolean = false,
+    private val duckOnSpeech: (speaking: Boolean) -> Boolean = { !mediaCoexist && it },
     private val onEvent: (RtcEvent) -> Unit,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -100,18 +100,22 @@ class SkydiveRtcClient(
 
     fun setSpeakerSilent(value: Boolean) {
         speaker.silent = value
-        audioDeviceModule?.setSpeakerMute(speaker.blocked)
+        updateSpeakerMute()
     }
 
     private var releaseMic: Job? = null
 
     // All track changes and disposal run on the service's main thread.
-    fun setMuted(value: Boolean, stopping: Boolean = false) {
+    fun setMuted(value: Boolean, stopping: Boolean = false, pausePlayback: Boolean = false) {
         releaseMic?.cancel()
         releaseMic = null
         muted = value
         meter.setMuted(value)
         audioDeviceModule?.setMicrophoneMute(value)
+        if (!stopping) {
+            speaker.playbackPaused = pausePlayback
+            updateSpeakerMute()
+        }
         if (value && !stopping) {
             // ADM already zeroes PCM. Abrupt RTP suspension can leave the receiver's
             // jitter buffer holding the last syllable until the next unmute.
@@ -124,8 +128,10 @@ class SkydiveRtcClient(
         }
     }
 
-    fun duck(value: Boolean) {
-        speaker.ducked = value
+    private fun updateSpeakerMute() {
+        // Read the current turn on the main thread, even for queued audio callbacks.
+        // Manual silence, focus pause and speech ducking share one gate, so none clears another.
+        speaker.ducked = duckOnSpeech(meter.isSpeaking())
         audioDeviceModule?.setSpeakerMute(speaker.blocked)
     }
 
@@ -289,7 +295,9 @@ class SkydiveRtcClient(
                     onEvent(RtcEvent.FirstSample)
                 }
                 val loud = !muted && TurnMeter.audible(ByteBuffer.wrap(samples.data), 700)
-                meter.input(SystemClock.elapsedRealtime(), loud)?.let { onEvent(RtcEvent.Speaking(it)) }
+                if (meter.input(SystemClock.elapsedRealtime(), loud) != null) {
+                    scope.launch(Dispatchers.Main.immediate) { updateSpeakerMute() }
+                }
             }
             .createAudioDeviceModule().also {
                 audioDeviceModule = it
@@ -658,7 +666,6 @@ class SkydiveRtcClient(
     fun disconnectPeerOnly() {
         generation++
         sessionId = null
-        duck(false)
         statsJob?.cancel()
         isChannelOpen = false
         runCatching { dataChannel?.unregisterObserver() }

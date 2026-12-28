@@ -54,6 +54,15 @@ class DockMenuTest {
         assertTrue(muted.copy(connecting = true).copy(connecting = false).muted)
     }
 
+    @Test fun focusPauseOffersResumeVoiceAndKeepsManualMute() {
+        for (muted in listOf(false, true)) for (connecting in listOf(false, true)) {
+            val paused = DockMic(muted = muted, connecting = connecting, voicePaused = true)
+            assertNull(paused.request)
+            assertEquals("恢复语音", paused.label)
+            assertEquals(muted, paused.copy(voicePaused = false).muted)
+        }
+    }
+
     @Test fun menuWrapsAndNeverOverlapsEvenAtFractionalDensities() {
         for (items in 2..(2 + DockAction.entries.size)) {
             for (width in listOf(0, 70, 104, 160, 224, 282, 296, 308, 348, 700, 1100)) {
