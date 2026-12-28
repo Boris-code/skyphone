@@ -28,6 +28,7 @@ pub fn scrcpy_config_for_serial(
     bitrate: Option<u32>,
     display_id: Option<u32>,
     video_codec: VideoCodec,
+    video_encoder: Option<String>,
     phone_audio: bool,
     mic: MicSource,
 ) -> ScrcpyConfig {
@@ -38,6 +39,7 @@ pub fn scrcpy_config_for_serial(
         bitrate: bitrate.unwrap_or(tier.bitrate),
         display_id,
         video_codec,
+        video_encoder,
         phone_audio,
         phone_mic: mic == MicSource::Phone,
         keep_active: false,
@@ -151,6 +153,17 @@ pub async fn resolve_up_device(adb: &Adb, requested: Option<&str>) -> Result<Str
     )
 }
 
+pub fn resolve_env_video_encoder(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    crate::cli::parse_video_encoder(raw).map(Some)
+}
+
+fn video_encoder_from_env() -> Result<Option<String>, String> {
+    resolve_env_video_encoder(std::env::var("SCRCPY_VIDEO_ENCODER").ok().as_deref())
+}
+
 pub fn up_to_run_args(args: &UpArgs, serial: &str) -> RunArgs {
     let voice = args.voice || (args.text.is_none() && !args.once);
     RunArgs {
@@ -165,6 +178,7 @@ pub fn up_to_run_args(args: &UpArgs, serial: &str) -> RunArgs {
         bitrate: None,
         display: None,
         video_codec: VideoCodec::H264,
+        video_encoder: video_encoder_from_env().ok().flatten(),
         no_codec_fallback: args.no_codec_fallback,
         reasoning: args.reasoning,
         speed: args.speed,
@@ -193,6 +207,7 @@ pub async fn run_up(
     sd_url: &str,
 ) -> Result<()> {
     validate_audio_sources(args.mic, args.phone_audio).map_err(anyhow::Error::msg)?;
+    video_encoder_from_env().map_err(anyhow::Error::msg)?;
     let non_interactive = args.daemon || !std::io::stdin().is_terminal();
     let codex_file = default_codex_auth_file();
     ensure_logged_in(
@@ -277,6 +292,7 @@ pub async fn run_foreground_sessions(
                 args.bitrate,
                 args.display,
                 args.video_codec,
+                args.video_encoder.clone(),
                 args.phone_audio,
                 args.mic,
             );
@@ -310,6 +326,7 @@ pub async fn run_foreground_sessions(
             args.bitrate,
             args.display,
             args.video_codec,
+            args.video_encoder.clone(),
             args.phone_audio,
             args.mic,
         );
@@ -416,6 +433,17 @@ mod tests {
         fast.model = Some("sd-ultrafast".into());
         assert_eq!(fast.speed, crate::cli::SpeedTier::Ultrafast);
         assert_eq!(fast.model.as_deref(), Some("sd-ultrafast"));
+    }
+
+    #[test]
+    fn up_resolves_scrcpy_video_encoder_env() {
+        assert_eq!(resolve_env_video_encoder(None), Ok(None));
+        assert_eq!(resolve_env_video_encoder(Some("   ")), Ok(None));
+        assert_eq!(
+            resolve_env_video_encoder(Some(" OMX.google.h264.encoder ")),
+            Ok(Some("OMX.google.h264.encoder".to_owned()))
+        );
+        assert!(resolve_env_video_encoder(Some("bad;encoder")).is_err());
     }
 
     #[tokio::test]
